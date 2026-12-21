@@ -4,7 +4,7 @@
 
 Hermes Agent v0.20.0 has a public Python plugin system with synchronous lifecycle hooks in both CLI and gateway sessions. The integration can avoid Hermes's private SQLite state entirely by installing a standalone observer plugin into an explicitly selected `HERMES_HOME`. That observer can write a minimal, repository-keyed JSONL transcript and forward normalized lifecycle events to Entire.
 
-The live model lifecycle remains unverified because the safe verification profile intentionally contains no copied credentials. Static CLI probing, installed-source inspection, official documentation, and synthetic hook fixtures are sufficient to build and test the preview without touching the real Hermes profile.
+The original research was static: the safe verification profile intentionally contains no copied credentials. The lifecycle has since been run live against unmodified Hermes v1.0.8 and v0.22.5 with a scripted local model and no credentials; see [Live Verification](#live-verification).
 
 ## Static Checks
 
@@ -154,7 +154,7 @@ The observer applies bounded text sanitization before persistence and the Go ada
 
 ## Gaps & Limitations
 
-- Live model lifecycle is not verified in the isolated profile because no credentials were copied into it.
+- Live runs used a scripted local model, not a hosted provider. A real model may phrase tool calls differently, for example with relative paths (see Live Verification).
 - `terminal` commands are not parsed. Repository selection requires an explicit top-level `workdir`/`cwd` or allowlisted path field; pathless tools are not attributed from process CWD. Git status supplies repository-relative changed paths after the tool returns.
 - Modified-file extraction can include files already dirty in the repository; Entire's own checkpoint baseline remains authoritative for content changes.
 - Hermes may not deliver `on_session_finalize` after a hard kill. TurnEnd still fires from `on_session_end` on normal turn completion.
@@ -164,18 +164,31 @@ The observer applies bounded text sanitization before persistence and the Go ada
 
 - Verification script: `agents/entire-agent-hermes/scripts/verify-hermes.sh`
 - Capture directory: the script's temp `$HERMES_HOME/entire/transcripts/`
-- Verification status: STATIC VERIFIED / LIVE UNVERIFIED
+- Verification status: STATIC VERIFIED / LIVE VERIFIED with a scripted local model (Hermes v1.0.8 and v0.22.5)
 - Notable source finding: in Hermes v0.20.0, `on_session_end` is a per-turn hook; `on_session_finalize` is the teardown hook
+
+## Live Verification
+
+Run against unmodified Hermes v1.0.8 and v0.22.5 (installed from source, which needs Python 3.14), Entire CLI built from `entireio/cli` main `db257fb0`, and the scripted model behind `HERMES_E2E_MODEL=mock`:
+
+- Lifecycle suite: every Hermes lifecycle test passes on both versions except `TestLifecycle_RewindPreCommit` and `TestLifecycle_RewindAfterCommit`, which fail for every agent because `entire checkpoint rewind --list` no longer exists in the CLI.
+- `TestLifecycle_HermesInteractiveExitEndsSession` covers what the shared suite does not: two interactive turns stay one Entire session, `/exit` delivers `on_session_finalize` and ends it with both files, and the commit's checkpoint holds that one session and both prompts.
+- Session IDs were never empty: `local-<sha256>` from the CLI (`-z` and interactive) and `api-<16 hex>` from the `api_server` gateway. Messaging-gateway sessions use `YYYYMMDD_HHMMSS_<8 hex>`; that path was not run here.
+- Hook keywords matched the source-verified lists. Both versions add `telemetry_schema_version`; v1.0.8 adds `conversation_id` to the tool hooks, `review_signals` and `side_question_token` to `post_llm_call`, and `failure_*` fields to `on_session_end`. `on_session_finalize` carries `platform` and `reason`.
+- `on_session_finalize` fires on interactive `/exit` on both versions. For `-z` it fires on v1.0.8 but not on v0.22.5, so a v0.22.5 one-shot session stays open in Entire after its TurnEnd.
+- With an absolute `write_file` path the transcript, session, commit trailer and checkpoint are all written. With a relative path and no `workdir`, nothing is attributed (no transcript, session or checkpoint), as designed. Hermes itself resolves such paths against its per-task workspace, which it reports as `Current working directory:` in the system prompt.
+- A fresh profile's first interactive start shows a shared-metrics consent picker until `telemetry.shared_metrics` is answered. v1.0.8's first start also installs default plugins in a detached child for about 40 seconds, and a second start during that window can stall past the harness's 45-second prompt wait; `security.allow_lazy_installs: false` avoids it.
+- On both versions an interactive start launches an on-demand `gateway run --idle-exit` for the profile, which outlives the CLI and exits after 10 idle minutes.
 
 ## E2E Test Prerequisites
 
 - Entire CLI: `entire` from `PATH` or `E2E_ENTIRE_BIN`; probed version 0.9.0
-- Hermes CLI: `hermes` from `PATH`; probed version 0.20.0
+- Hermes CLI: `hermes` from `PATH`; probed version 0.20.0, run live on 0.22.5 and 1.0.8
 - Explicit isolated profile: `HERMES_HOME=$(mktemp -d)`; never the real profile
 - External binary: `entire-agent-hermes` on `PATH`
 - Non-interactive prompt: `hermes -z '<prompt>' --yolo --ignore-rules`
 - Interactive mode: `hermes --cli --yolo --ignore-rules`
 - Expected prompt pattern: `❯`
 - Timeout multiplier: 2.0
-- Bootstrap: an isolated profile must be configured through environment-only test credentials or a disposable config; no real profile files may be copied
+- Bootstrap: an isolated profile must be configured through environment-only test credentials or a disposable config; no real profile files may be copied. `HERMES_E2E_MODEL=mock` configures it for the harness's scripted local model instead
 - Transient errors: `overloaded`, `rate limit`, `429`, `500`, `503`, `529`, `ECONNRESET`, `ETIMEDOUT`, `timeout`
