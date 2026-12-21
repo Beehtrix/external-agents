@@ -56,9 +56,34 @@ func TestHermesMockReplyAnswersOtherRequestsWithText(t *testing.T) {
 		"no tools offered": `{"messages":[{"role":"user","content":"Create a file called a.txt containing 'a'."}]}`,
 		"no file prompt":   `{"messages":[{"role":"user","content":"Summarize this session."}],"tools":[{"function":{"name":"write_file"}}]}`,
 		"traversal":        `{"messages":[{"role":"user","content":"Create a file called ../a.txt containing 'a'."}],"tools":[{"function":{"name":"write_file"}}]}`,
+		"outside workdir":  `{"messages":[{"role":"system","content":"Current working directory: /tmp/e2e-repo-1"},{"role":"user","content":"Create a file called /tmp/a.txt containing 'a'."}],"tools":[{"function":{"name":"write_file"}}]}`,
+		"absolute, no dir": `{"messages":[{"role":"user","content":"Create a file called /tmp/e2e-repo-1/a.txt containing 'a'."}],"tools":[{"function":{"name":"write_file"}}]}`,
 		"empty":            `{"messages":[]}`,
 	} {
 		assert.Equal(t, hermesMockReply{Text: "OK."}, decideHermesMockReply(hermesMockTestRequest(t, body)), name)
+	}
+}
+
+func TestHermesMockTargetStaysInsideWorkdir(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, workdir, want string }{
+		{"a..b.txt", "/tmp/e2e-repo-1", "/tmp/e2e-repo-1/a..b.txt"},
+		{"docs/./notes.txt", "/tmp/e2e-repo-1", "/tmp/e2e-repo-1/docs/notes.txt"},
+		{"/tmp/e2e-repo-1/sub/c.txt", "/tmp/e2e-repo-1", "/tmp/e2e-repo-1/sub/c.txt"},
+	} {
+		got, ok := hermesMockTarget(tc.name, tc.workdir)
+		assert.True(t, ok, tc.name)
+		assert.Equal(t, tc.want, got, tc.name)
+	}
+	for _, tc := range []struct{ name, workdir string }{
+		{"../a.txt", "/tmp/e2e-repo-1"},
+		{"sub/../../a.txt", "/tmp/e2e-repo-1"},
+		{"/tmp/e2e-repo-10/a.txt", "/tmp/e2e-repo-1"},
+		{"/tmp/e2e-repo-1/../a.txt", "/tmp/e2e-repo-1"},
+		{"/tmp/e2e-repo-1/a.txt", ""},
+	} {
+		_, ok := hermesMockTarget(tc.name, tc.workdir)
+		assert.False(t, ok, tc.name)
 	}
 }
 
@@ -186,6 +211,42 @@ func TestPrepareHermesHomeKeepsExistingAnswersAndModel(t *testing.T) {
 	assert.Equal(t, map[string]any{"shared_metrics": map[string]any{"enabled": true}}, got["telemetry"])
 }
 
+func TestPrepareHermesHomeFillsUnansweredKeysInExistingSections(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	config := filepath.Join(home, "config.yaml")
+	original := "telemetry:\n  other: kept\n  shared_metrics: null\nsecurity:\n  redact: true\n"
+	require.NoError(t, os.WriteFile(config, []byte(original), 0o600))
+
+	require.NoError(t, prepareHermesHome(home, "http://127.0.0.1:1/v1"))
+
+	var got map[string]any
+	data, err := os.ReadFile(config)
+	require.NoError(t, err)
+	require.NoError(t, yaml.Unmarshal(data, &got))
+	assert.Equal(t, map[string]any{
+		"other":          "kept",
+		"shared_metrics": map[string]any{"enabled": false, "send": false, "offer_version": 2},
+	}, got["telemetry"])
+	assert.Equal(t, map[string]any{"redact": true, "allow_lazy_installs": false}, got["security"])
+}
+
+func TestPrepareHermesHomeKeepsExplicitLazyInstallChoice(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	config := filepath.Join(home, "config.yaml")
+	require.NoError(t, os.WriteFile(config, []byte("security:\n  allow_lazy_installs: true\ntelemetry: ~\n"), 0o600))
+
+	require.NoError(t, prepareHermesHome(home, "http://127.0.0.1:1/v1"))
+
+	var got map[string]any
+	data, err := os.ReadFile(config)
+	require.NoError(t, err)
+	require.NoError(t, yaml.Unmarshal(data, &got))
+	assert.Equal(t, map[string]any{"allow_lazy_installs": true}, got["security"])
+	assert.Equal(t, map[string]any{"shared_metrics": map[string]any{"enabled": false, "send": false, "offer_version": 2}}, got["telemetry"])
+}
+
 func TestPrepareHermesHomeCreatesConfigAndRejectsNonMapping(t *testing.T) {
 	t.Parallel()
 	home := filepath.Join(t.TempDir(), "profile")
@@ -196,7 +257,11 @@ func TestPrepareHermesHomeCreatesConfigAndRejectsNonMapping(t *testing.T) {
 
 	bad := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(bad, "config.yaml"), []byte("- a\n- b\n"), 0o600))
-	assert.Error(t, prepareHermesHome(bad, ""))
+	require.Error(t, prepareHermesHome(bad, ""))
+
+	badSection := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(badSection, "config.yaml"), []byte("telemetry: off\n"), 0o600))
+	assert.Error(t, prepareHermesHome(badSection, ""))
 }
 
 func strconvQuote(s string) string {

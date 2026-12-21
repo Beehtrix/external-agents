@@ -119,18 +119,40 @@ func decideHermesMockReply(req hermesMockRequest) hermesMockReply {
 		return hermesMockReply{Text: "OK."}
 	}
 	match := hermesMockFilePrompt.FindStringSubmatch(last.text())
-	if match == nil || strings.Contains(match[1], "..") {
+	if match == nil {
 		return hermesMockReply{Text: "OK."}
 	}
-	path := match[1]
-	// The observer attributes a write only through an absolute target or an
-	// explicit workdir, never through the process directory, so anchor the
-	// path to the directory Hermes reports. Without one the relative name is
-	// sent unchanged and the run shows that no session was recorded.
-	if workdir := hermesMockSystemWorkdir(req); workdir != "" && !filepath.IsAbs(path) {
-		path = filepath.Join(workdir, path)
+	path, ok := hermesMockTarget(match[1], hermesMockSystemWorkdir(req))
+	if !ok {
+		return hermesMockReply{Text: "OK."}
 	}
 	return hermesMockReply{ToolName: "write_file", ToolArgs: map[string]string{"path": path, "content": match[2]}}
+}
+
+// hermesMockTarget keeps every scripted write inside the working directory
+// Hermes reports. The observer attributes a write only through an absolute
+// target or an explicit workdir, never through the process directory, so a
+// relative name is anchored to that directory. Without one, a relative name
+// is sent unchanged and the run shows that no session was recorded; an
+// absolute name is refused because nothing confines it.
+func hermesMockTarget(name, workdir string) (string, bool) {
+	if !filepath.IsAbs(name) {
+		if !filepath.IsLocal(name) {
+			return "", false
+		}
+		if workdir == "" {
+			return name, true
+		}
+		return filepath.Join(workdir, name), true
+	}
+	if workdir == "" {
+		return "", false
+	}
+	name = filepath.Clean(name)
+	if rel, err := filepath.Rel(filepath.Clean(workdir), name); err != nil || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return name, true
 }
 
 func hermesMockOffersTool(req hermesMockRequest, name string) bool {
@@ -291,11 +313,11 @@ func hermesMockUsage() map[string]int {
 // profile's config.yaml, keeping every other key (including the plugin
 // enablement written by `entire enable`):
 //   - telemetry.shared_metrics: Hermes's own "No thanks" answer, added only when
-//     the profile has not answered. An unanswered profile opens a consent
+//     the profile has not answered (absent or null). An unanswered profile opens a consent
 //     picker on the first interactive start, before the input prompt.
 //   - security.allow_lazy_installs: false, when modelBaseURL is set and the
-//     profile has no security section, so a fresh profile skips Hermes's
-//     background install of its default plugins.
+//     profile does not set it, so a fresh profile skips Hermes's background
+//     install of its default plugins.
 //   - model: the scripted endpoint, when modelBaseURL is set.
 func prepareHermesHome(home, modelBaseURL string) error {
 	path := filepath.Join(home, "config.yaml")
@@ -314,22 +336,17 @@ func prepareHermesHome(home, modelBaseURL string) error {
 	}
 	mapping := root.Content[0]
 
-	if hermesYAMLValue(mapping, "telemetry") == nil {
-		if err := setHermesYAMLValue(mapping, "telemetry", map[string]any{
-			"shared_metrics": map[string]any{"enabled": false, "send": false, "offer_version": 2},
-		}); err != nil {
-			return err
-		}
+	if err := setHermesYAMLDefault(mapping, "telemetry", "shared_metrics",
+		map[string]any{"enabled": false, "send": false, "offer_version": 2}); err != nil {
+		return err
 	}
 	if modelBaseURL != "" {
 		// A fresh profile's first start otherwise fetches and installs Hermes's
 		// default plugins in a detached child (about 40 s, network included),
 		// and the next test's start can stall behind it. The scripted model
 		// needs none of them.
-		if hermesYAMLValue(mapping, "security") == nil {
-			if err := setHermesYAMLValue(mapping, "security", map[string]any{"allow_lazy_installs": false}); err != nil {
-				return err
-			}
+		if err := setHermesYAMLDefault(mapping, "security", "allow_lazy_installs", false); err != nil {
+			return err
 		}
 		if err := setHermesYAMLValue(mapping, "model", map[string]any{
 			"provider":       "custom",
@@ -362,6 +379,26 @@ func hermesYAMLValue(mapping *yaml.Node, key string) *yaml.Node {
 		}
 	}
 	return nil
+}
+
+// setHermesYAMLDefault sets section.key to value unless the profile already
+// gives that key a non-null value, keeping the section's other keys.
+func setHermesYAMLDefault(mapping *yaml.Node, section, key string, value any) error {
+	node := hermesYAMLValue(mapping, section)
+	if hermesYAMLNull(node) {
+		return setHermesYAMLValue(mapping, section, map[string]any{key: value})
+	}
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("config.yaml %s must be a mapping", section)
+	}
+	if !hermesYAMLNull(hermesYAMLValue(node, key)) {
+		return nil
+	}
+	return setHermesYAMLValue(node, key, value)
+}
+
+func hermesYAMLNull(node *yaml.Node) bool {
+	return node == nil || (node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null")
 }
 
 func setHermesYAMLValue(mapping *yaml.Node, key string, value any) error {
