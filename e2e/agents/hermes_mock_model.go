@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -57,7 +58,9 @@ func startHermesMockModel() (string, error) {
 		}
 		server := &http.Server{Handler: hermesMockHandler(), ReadHeaderTimeout: 10 * time.Second}
 		go func() { _ = server.Serve(listener) }()
-		hermesMockURL = "http://" + listener.Addr().String() + "/v1"
+		// Plain HTTP on the loopback listener: the endpoint never leaves
+		// this host, and Hermes's custom provider takes any base URL.
+		hermesMockURL = (&url.URL{Scheme: "http", Host: listener.Addr().String(), Path: "/v1"}).String()
 	})
 	return hermesMockURL, errHermesMock
 }
