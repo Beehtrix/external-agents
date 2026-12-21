@@ -31,6 +31,31 @@ type RewindPoint struct {
 	SessionID      string `json:"session_id"`
 }
 
+// Session is one entry from `entire session list --json`.
+type Session struct {
+	SessionID    string   `json:"session_id"`
+	Agent        string   `json:"agent"`
+	Status       string   `json:"status"`
+	WorktreePath string   `json:"worktree_path"`
+	Turns        int      `json:"turns"`
+	FilesTouched []string `json:"files_touched"`
+}
+
+// SessionList runs `entire session list --json` and parses the JSON output.
+func SessionList(t *testing.T, dir string) []Session {
+	t.Helper()
+	out := run(t, dir, "session", "list", "--json")
+	jsonOut := out
+	if idx := strings.Index(out, "["); idx > 0 {
+		jsonOut = out[idx:]
+	}
+	var sessions []Session
+	if err := json.Unmarshal([]byte(jsonOut), &sessions); err != nil {
+		t.Fatalf("parse session list: %v\nraw output: %s", err, out)
+	}
+	return sessions
+}
+
 // Enable runs `entire enable` for the given agent with telemetry disabled.
 func Enable(t *testing.T, dir, agent string) {
 	t.Helper()

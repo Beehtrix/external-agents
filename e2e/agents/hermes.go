@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -21,6 +22,13 @@ func init() {
 }
 
 type Hermes struct{}
+
+// The disposable profile is prepared once per process; `entire enable` keeps
+// the merged keys when it later adds the observer to the same config.yaml.
+var (
+	hermesHomeOnce sync.Once
+	errHermesHome  error
+)
 
 func (h *Hermes) Name() string               { return "hermes" }
 func (h *Hermes) Binary() string             { return "hermes" }
@@ -52,7 +60,16 @@ func (h *Hermes) Bootstrap() error {
 			return fmt.Errorf("Hermes E2E refuses the real profile tree %s", realProfile)
 		}
 	}
-	return nil
+	hermesHomeOnce.Do(func() {
+		var modelURL string
+		if hermesMockModelEnabled() {
+			if modelURL, errHermesHome = startHermesMockModel(); errHermesHome != nil {
+				return
+			}
+		}
+		errHermesHome = prepareHermesHome(home, modelURL)
+	})
+	return errHermesHome
 }
 
 func (h *Hermes) IsTransientError(out Output, _ error) bool {
